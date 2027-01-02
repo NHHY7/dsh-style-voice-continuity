@@ -12,6 +12,7 @@ import {
   findNegations,
   findOutlinesForChapter,
   formatCheckReport,
+  MAX_REPORT_HITS,
   maskDialogue,
   parseChapterFile,
   parseProseLines,
@@ -243,4 +244,130 @@ test('first-person anchor is chosen when the narration is dominated by 我', () 
   const chapters = [{ chapterNo: 1, text: '我推开门。我看见桌上的杯子。我伸手拿起来。我转身问：“谁放的？”我说完，把杯子放下。我靠在门边。' }];
   const markdown = buildBaseline(chapters);
   assert.match(markdown, /第一人称限知/);
+});
+
+test('person anchor ignores pronoun characters inside compounds', () => {
+  const first = [{
+    chapterNo: 1,
+    text: `我推开门。${'我看向其他屋子，其它声音都停了。'.repeat(6)}`,
+  }];
+  const firstMarkdown = buildBaseline(first);
+  assert.match(firstMarkdown, /第一人称限知/);
+  assert.doesNotMatch(firstMarkdown, /第三人称限知/);
+
+  const third = [{
+    chapterNo: 1,
+    text: `他推开门。${'我们站在门外，其他人都没说话，其它声音也停了。'.repeat(6)}`,
+  }];
+  const thirdMarkdown = buildBaseline(third);
+  assert.match(thirdMarkdown, /第三人称限知/);
+  assert.doesNotMatch(thirdMarkdown, /第一人称限知/);
+});
+
+test('banned terms are counted from narration, not dialogue, headings, code or comments', () => {
+  const clean = '他转身，走到门边，把伞放下。雨声很密，落在窗台上。她站在门口，看着他的背影。他走到桌边，把杯子拿起，又放回原处。她低头，把书合上，推到一边。';
+  const dialogueOnly = `${clean}\n\n“仿佛。”\n\n“仿佛。”\n\n“仿佛。”\n\n“仿佛。”\n`;
+  assert.ok(!extractBannedTerms(buildBaseline([{ chapterNo: 1, text: dialogueOnly }])).includes('仿佛'));
+
+  const narration = `${clean}\n\n他仿佛转身。\n`;
+  assert.ok(extractBannedTerms(buildBaseline([{ chapterNo: 1, text: narration }])).includes('仿佛'));
+
+  const decorated = `${clean}\n\n# 仿佛\n\n\`\`\`\n仿佛\n\`\`\`\n\n<!-- 仿佛 -->\n\n“仿佛。”\n`;
+  assert.ok(!extractBannedTerms(buildBaseline([{ chapterNo: 1, text: decorated }])).includes('仿佛'));
+});
+
+test('empty or punctuation-only suggestions are never marked auto-applicable', () => {
+  const text = '雨停了。\n\n他终于明白了。\n';
+  const analysis = analyzeChapterText(text, baseline);
+  assert.equal(analysis.hits.length, 1);
+  assert.equal(analysis.hits[0].suggestion, '');
+  assert.equal(analysis.hits[0].autoApplicable, false);
+  assert.equal(applyChapterFixes(text, analysis.hits), text);
+  const report = formatCheckReport({
+    fileLabel: 'chapters/ch01-test.md',
+    state: '已开启（当前会话）',
+    analysis,
+    requestedWrite: true,
+    written: false,
+    backupLabel: '',
+  });
+  assert.match(report, /删去本句｜需人工确认/);
+  assert.match(report, /未写回：没有可自动应用的替换/);
+});
+
+test('outline selection ranks filename > title/opening > body mention and deduplicates paths', () => {
+  const filler = '铺垫。'.repeat(80);
+  const files = [
+    { path: '.novel/outline/body.md', content: `${filler}\n第3章正文深处。` },
+    { path: '.novel/outline/ch03-细纲.md', content: '第3章细纲。' },
+    { path: '.novel/outline/title.md', content: `第3章 标题\n${filler}` },
+    { path: '.novel/outline/open.md', content: `开头就是第3章的事。\n${filler}` },
+    { path: '.novel/outline/ch03-细纲.md', content: '重复路径副本。' },
+    { path: '.novel/outline/global.md', content: '通用设定。' },
+    { path: '.novel/outline/ch04-细纲.md', content: '第4章细纲。' },
+  ];
+  assert.deepEqual(findOutlinesForChapter(files, 3).map((f) => f.path), [
+    '.novel/outline/ch03-细纲.md',
+    '.novel/outline/title.md',
+    '.novel/outline/open.md',
+  ]);
+  const mentionOnly = findOutlinesForChapter([
+    { path: '.novel/outline/body.md', content: `${filler}\n第3章正文深处。` },
+    { path: '.novel/outline/global.md', content: '通用设定。' },
+  ], 3);
+  assert.deepEqual(mentionOnly.map((f) => f.path), ['.novel/outline/body.md']);
+  // A chapter number in a directory name is not a file-name hit and must not
+  // outrank a real title/opening match.
+  const directoryOnly = findOutlinesForChapter([
+    { path: '.novel/outline/ch03/body.md', content: `${filler}\n正文深处。` },
+    { path: '.novel/outline/title.md', content: '第3章 标题\n正文。' },
+  ], 3);
+  assert.deepEqual(directoryOnly.map((f) => f.path), [
+    '.novel/outline/title.md',
+    '.novel/outline/ch03/body.md',
+  ]);
+  const global = findOutlinesForChapter([
+    { path: '.novel/outline/global.md', content: '通用设定。' },
+  ], 3);
+  assert.deepEqual(global.map((f) => f.path), ['.novel/outline/global.md']);
+});
+
+test('check reports show at most 100 hits while still reporting full totals', () => {
+  const text = Array.from({ length: 101 }, () => '她仿佛很愤怒。').join('\n\n');
+  const analysis = analyzeChapterText(text, baseline);
+  assert.equal(analysis.hits.length, 101);
+  const common = {
+    fileLabel: 'chapters/ch01-long.md',
+    state: '已开启（当前会话）',
+    analysis,
+  };
+  const preview = formatCheckReport({ ...common, requestedWrite: false, written: false, backupLabel: '' });
+  assert.equal((preview.match(/【第\d+句｜/g) ?? []).length, MAX_REPORT_HITS);
+  assert.match(preview, /仅展示前 100 条；共命中 101 句，未展示 1 句。/);
+  assert.match(preview, /预览（未写回）/);
+  const written = formatCheckReport({
+    ...common,
+    requestedWrite: true,
+    written: true,
+    backupLabel: '.voice-backups/x/chapters/ch01-long.md',
+    appliedCount: 101,
+  });
+  assert.equal((written.match(/【第\d+句｜/g) ?? []).length, MAX_REPORT_HITS);
+  assert.match(written, /已写回：按全部命中句处理，共自动应用 101 句；报告仅展示前 100 条，未展示 1 句命中。/);
+});
+
+test('paragraph numbers increment only across real paragraph breaks while line numbers stay exact', () => {
+  const parsed = parseProseLines('第一行。\n第二行。\n\n第三行。\n');
+  assert.deepEqual(parsed.prose.map((p) => p.paragraphNo), [1, 1, 2]);
+  assert.deepEqual(parsed.prose.map((p) => p.lineIndex), [0, 1, 3]);
+
+  const text = '他似乎很愤怒。\n她很好。\n\n他终于明白了。\n';
+  const hits = hitsFor(text);
+  const first = hits.find((hit) => hit.original === '他似乎很愤怒。');
+  const last = hits.find((hit) => hit.original === '他终于明白了。');
+  assert.ok(first);
+  assert.ok(last);
+  assert.equal(first.paragraphNo, 1);
+  assert.equal(last.paragraphNo, 2);
+  assert.equal(last.lineIndex, 3);
 });

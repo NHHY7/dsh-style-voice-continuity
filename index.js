@@ -22,6 +22,13 @@ export const inject = ['tools', 'commands'];
 const BASELINE_FILE = '风格基线.md';
 const BACKUP_DIR = '.voice-backups';
 const OUTPUT_SCHEMA = { type: 'string' };
+const STATE_MAX_ENTRIES = 1024;
+const STATE_TTL_MS = 24 * 60 * 60 * 1000;
+const REQUIRED_BASELINE_SECTIONS = [
+  ['## 具体写法', /^##\s+具体写法\s*#*\s*$/],
+  ['## 禁语与套话', /^##\s+禁语与套话\s*#*\s*$/],
+  ['## 叙事锚点', /^##\s+叙事锚点\s*#*\s*$/],
+];
 
 function renderText(_args, value) {
   return [{ type: 'text', text: String(value ?? '') }];
@@ -35,15 +42,80 @@ function sessionIds(invocation) {
   };
 }
 
-function stateKeys(workspace, invocation) {
+function hasId(value) {
+  return value !== undefined && value !== null && String(value).length > 0;
+}
+
+/** Exactly one state key per invocation: session first, then agent, otherwise none. */
+export function stateKeyFor(invocation) {
   const ids = sessionIds(invocation);
-  const keys = [];
-  if (ids.sessionId) keys.push(`s:${ids.sessionId}`);
-  if (ids.agentId) keys.push(`a:${ids.agentId}`);
-  // Workspace is only a last resort when no session/agent identity is available.
-  // Otherwise switching one session on would silently switch new sessions on too.
-  if (!keys.length && workspace) keys.push(`w:${workspace}`);
-  return keys;
+  if (hasId(ids.sessionId)) return `s:${ids.sessionId}`;
+  if (hasId(ids.agentId)) return `a:${ids.agentId}`;
+  return null;
+}
+
+/**
+ * In-memory, process-local switch state with TTL and capacity eviction.
+ * Disabling a key removes it immediately so idle sessions cannot grow the map.
+ */
+export function createVoiceState({ maxEntries = STATE_MAX_ENTRIES, ttlMs = STATE_TTL_MS, now = Date.now } = {}) {
+  const entries = new Map();
+  const limit = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : STATE_MAX_ENTRIES;
+  const ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : STATE_TTL_MS;
+
+  function pruneAt(timestamp) {
+    for (const [key, touchedAt] of entries) {
+      if (timestamp - touchedAt >= ttl) entries.delete(key);
+    }
+  }
+
+  return {
+    isOn(key) {
+      if (!key) return false;
+      const timestamp = now();
+      pruneAt(timestamp);
+      if (!entries.has(key)) return false;
+      // Refresh recency so an active session stays alive; idle entries age out.
+      entries.delete(key);
+      entries.set(key, timestamp);
+      return true;
+    },
+    enable(key) {
+      if (!key) return;
+      const timestamp = now();
+      pruneAt(timestamp);
+      entries.delete(key);
+      entries.set(key, timestamp);
+      while (entries.size > limit) {
+        const oldest = entries.keys().next().value;
+        entries.delete(oldest);
+      }
+    },
+    disable(key) {
+      if (key) entries.delete(key);
+    },
+    prune() {
+      pruneAt(now());
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
+/**
+ * Accept "on", "/voice on", " /voice ON " and invocation.args as an array or string.
+ * Returns the normalized action token; callers still reject unknown values.
+ */
+export function parseVoiceAction(invocation) {
+  let text = '';
+  if (Array.isArray(invocation?.args)) {
+    text = invocation.args.map((part) => String(part ?? '')).join(' ').trim();
+  } else if (typeof invocation?.args === 'string') {
+    text = invocation.args.trim();
+  }
+  if (!text) text = String(invocation?.rawInput ?? '').trim();
+  return text.replace(/^\/voice(?:\s+|$)/i, '').trim().toLowerCase();
 }
 
 function resolveWorkspace(ctx, invocation) {
@@ -69,26 +141,16 @@ function resolveWorkspace(ctx, invocation) {
   return path.resolve(directory);
 }
 
-function workspaceKey(ctx, invocation) {
-  try {
-    return resolveWorkspace(ctx, invocation);
-  } catch {
-    return null;
-  }
-}
-
 function isVoiceOn(ctx, invocation, state) {
-  const keys = stateKeys(workspaceKey(ctx, invocation), invocation);
-  for (const key of keys) {
-    if (state.has(key)) return state.get(key);
-  }
-  return false;
+  const key = stateKeyFor(invocation);
+  return key ? state.isOn(key) : false;
 }
 
 function setVoiceState(ctx, invocation, state, enabled) {
-  const keys = stateKeys(workspaceKey(ctx, invocation), invocation);
-  if (!keys.length) throw new Error('无法确定当前会话标识，不能切换文风延续开关。');
-  for (const key of keys) state.set(key, enabled);
+  const key = stateKeyFor(invocation);
+  if (!key) throw new Error('无法确定当前会话标识（sessionId 或 agentId），不能切换文风延续开关。');
+  if (enabled) state.enable(key);
+  else state.disable(key);
 }
 
 function stateLabel(ctx, invocation, state) {
@@ -105,9 +167,11 @@ function toPosix(relativePath) {
   return relativePath.split(path.sep).join('/');
 }
 
-function isWithin(root, candidate) {
+export function isWithin(root, candidate) {
   const relative = path.relative(root, candidate);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  if (relative === '') return true;
+  if (relative === '..' || relative.startsWith(`..${path.sep}`)) return false;
+  return !path.isAbsolute(relative);
 }
 
 async function realWorkspace(workspace) {
@@ -121,6 +185,33 @@ async function readInsideWorkspace(workspace, filePath, label) {
     throw new Error(`${label} 指向工作区之外，已拒绝读取。`);
   }
   return fs.readFile(real, 'utf8');
+}
+
+export function validateBaselineSections(baseline) {
+  const lines = String(baseline ?? '').split(/\r\n|\n|\r/).map((line) => line.trim());
+  const missing = REQUIRED_BASELINE_SECTIONS
+    .filter(([, pattern]) => !lines.some((line) => pattern.test(line)))
+    .map(([label]) => label);
+  if (missing.length) {
+    throw new Error(
+      `${BASELINE_FILE} 缺少必需小节：${missing.join('、')}。请在 ${BASELINE_FILE} 中手工补齐“## 具体写法”“## 禁语与套话”“## 叙事锚点”三个小节后重试；本次未修改任何文件。`,
+    );
+  }
+}
+
+async function readBaselineFile(workspace) {
+  const baselineFile = path.join(workspace, BASELINE_FILE);
+  let baseline;
+  try {
+    baseline = await readInsideWorkspace(workspace, baselineFile, BASELINE_FILE);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      throw new Error(`还没有 ${BASELINE_FILE}。请先明确说“更新风格基线”，或手工创建这份文件。`);
+    }
+    throw error;
+  }
+  validateBaselineSections(baseline);
+  return baseline;
 }
 
 async function walkFiles(dir, { skipHidden = true } = {}) {
@@ -242,12 +333,43 @@ function timestampLabel(date) {
 }
 
 async function createBackup(workspace, chapter, originalText) {
-  const backupRoot = path.join(workspace, BACKUP_DIR);
-  await fs.mkdir(backupRoot, { recursive: true });
   const rootReal = await realWorkspace(workspace);
+  const backupRoot = path.join(rootReal, BACKUP_DIR);
+
+  // Validate an existing backup path BEFORE creating anything. In particular,
+  // never let mkdir follow a symlink/junction that points outside the workspace.
+  let backupRootExists = false;
+  try {
+    await fs.lstat(backupRoot);
+    backupRootExists = true;
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') throw error;
+  }
+  if (backupRootExists) {
+    let existingReal;
+    try {
+      existingReal = await fs.realpath(backupRoot);
+    } catch {
+      throw new Error('备份目录 .voice-backups 无法解析（可能是失效的符号链接），已中止写回，原稿未改。');
+    }
+    if (!isWithin(rootReal, existingReal)) {
+      throw new Error('备份目录 .voice-backups 指向工作区之外，已中止写回，原稿未改。');
+    }
+    const existingStat = await fs.stat(existingReal);
+    if (!existingStat.isDirectory()) {
+      throw new Error('备份路径 .voice-backups 不是目录，已中止写回，原稿未改。');
+    }
+  } else {
+    await fs.mkdir(backupRoot, { recursive: true });
+  }
+
+  // Second realpath check after (possible) creation, before writing a backup.
   const backupReal = await fs.realpath(backupRoot);
   if (!isWithin(rootReal, backupReal)) {
     throw new Error('备份目录 .voice-backups 指向工作区之外，已中止写回，原稿未改。');
+  }
+  if (!(await fs.stat(backupReal)).isDirectory()) {
+    throw new Error('备份路径 .voice-backups 不是目录，已中止写回，原稿未改。');
   }
   const stamp = timestampLabel(new Date());
   let backupDir = path.join(backupRoot, stamp);
@@ -261,7 +383,10 @@ async function createBackup(workspace, chapter, originalText) {
   await fs.writeFile(backupFile, originalText, { encoding: 'utf8', flag: 'wx' });
   return {
     file: backupFile,
-    label: toPosix(path.relative(workspace, backupFile)),
+    // backupFile lives under rootReal, which can differ from the unresolved
+    // workspace spelling (e.g. Windows 8.3 temp paths). Keep the report label
+    // relative to the real workspace so it is a stable workspace-relative path.
+    label: toPosix(path.relative(rootReal, backupFile)),
   };
 }
 
@@ -293,16 +418,7 @@ async function prewriteBrief(workspace, chapterNo, volume) {
       `尚未找到 ${chapterTag(chapterNo)} 的上下文包。请先运行 python3 .novel/scripts/build_context.py --chapter ${chapterNo}，确认生成 .novel/progress/context/${chapterTag(chapterNo)}-context.md 后，再调用写前简报。`,
     );
   }
-  const baselineFile = path.join(workspace, BASELINE_FILE);
-  let baseline;
-  try {
-    baseline = await readInsideWorkspace(workspace, baselineFile, BASELINE_FILE);
-  } catch (error) {
-    if (error && error.code === 'ENOENT') {
-      throw new Error(`还没有 ${BASELINE_FILE}。请先明确说“更新风格基线”，或手工创建这份文件。`);
-    }
-    throw error;
-  }
+  const baseline = await readBaselineFile(workspace);
   const outlines = await discoverOutlineFiles(workspace);
   const outline = composeOutlineText(outlines, chapterNo);
   const { brief } = buildBrief({
@@ -313,37 +429,68 @@ async function prewriteBrief(workspace, chapterNo, volume) {
   return brief;
 }
 
-async function checkChapter(workspace, chapterNo, volume, requestedWrite) {
-  const chapter = await findChapter(workspace, chapterNo, volume);
-  const baselineFile = path.join(workspace, BASELINE_FILE);
-  let baseline;
+const writeQueues = new Map();
+
+/**
+ * Serialize mutating checks for the same chapter within this process so two
+ * concurrent write:true calls cannot both back up and overwrite the same base.
+ */
+async function withWriteLock(key, task) {
+  const previous = writeQueues.get(key) ?? Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate);
+  writeQueues.set(key, tail);
+  await previous;
   try {
-    baseline = await readInsideWorkspace(workspace, baselineFile, BASELINE_FILE);
-  } catch (error) {
-    if (error && error.code === 'ENOENT') {
-      throw new Error(`还没有 ${BASELINE_FILE}。请先明确说“更新风格基线”，或手工创建这份文件。`);
-    }
-    throw error;
+    return await task();
+  } finally {
+    release();
+    if (writeQueues.get(key) === tail) writeQueues.delete(key);
   }
+}
+
+async function checkChapter(workspace, chapterNo, volume, requestedWrite, hooks = {}) {
+  const target = await findChapter(workspace, chapterNo, volume);
+  const rootReal = await realWorkspace(workspace);
+  const key = `${rootReal}\0${path.resolve(target.file)}`;
+  return withWriteLock(key, () => checkChapterLocked(workspace, chapterNo, volume, requestedWrite, hooks));
+}
+
+async function checkChapterLocked(workspace, chapterNo, volume, requestedWrite, hooks = {}) {
+  const chapter = await findChapter(workspace, chapterNo, volume);
+  const baseline = await readBaselineFile(workspace);
   const original = await readInsideWorkspace(workspace, chapter.file, chapter.relative);
   const analysis = analyzeChapterText(original, baseline);
   let written = false;
   let backupLabel = '';
+  let appliedCount = 0;
   if (requestedWrite && analysis.hits.length > 0) {
     const replacement = applyChapterFixes(original, analysis.hits);
     if (replacement !== original) {
+      if (typeof hooks?.afterAnalyze === 'function') {
+        await hooks.afterAnalyze({ workspace, file: chapter.file, chapter });
+      }
       const beforeBackup = await readInsideWorkspace(workspace, chapter.file, chapter.relative);
       if (beforeBackup !== original) {
         throw new Error('原稿在检查期间发生变化，已中止写回且未创建备份。请重新调用 voice_check_chapter。');
       }
       const backup = await createBackup(workspace, chapter, original);
       backupLabel = backup.label;
+      if (typeof hooks?.afterBackup === 'function') {
+        await hooks.afterBackup({ workspace, file: chapter.file, chapter, backup });
+      }
       const beforeWrite = await readInsideWorkspace(workspace, chapter.file, chapter.relative);
       if (beforeWrite !== original) {
         throw new Error('原稿在备份后发生变化，已中止写回。备份已保留，请手工合并。');
       }
       await atomicWriteUtf8(chapter.file, replacement);
       written = true;
+      appliedCount = analysis.hits.filter((hit) => (
+        hit.autoApplicable !== false
+        && hit.suggestion !== ''
+        && hit.suggestion !== hit.original
+      )).length;
     }
   }
   return {
@@ -354,6 +501,7 @@ async function checkChapter(workspace, chapterNo, volume, requestedWrite) {
       requestedWrite,
       written,
       backupLabel,
+      appliedCount,
     }),
     written,
   };
@@ -363,8 +511,12 @@ function toolText(value) {
   return String(value ?? '');
 }
 
-export function apply(ctx) {
-  const state = new Map();
+export function apply(ctx, pluginOptions) {
+  const state = createVoiceState();
+  // Optional test seam only; Cordis calls apply(ctx) without it.
+  const hooks = pluginOptions && typeof pluginOptions === 'object' && pluginOptions.hooks
+    ? pluginOptions.hooks
+    : {};
 
   const baselineTool = {
     name: 'voice_update_baseline',
@@ -426,7 +578,7 @@ export function apply(ctx) {
       requireVoiceOn(ctx, exec, state);
       const workspace = resolveWorkspace(ctx, exec);
       const requestedWrite = args.write === true;
-      const result = await checkChapter(workspace, args.chapter, args.volume, requestedWrite);
+      const result = await checkChapter(workspace, args.chapter, args.volume, requestedWrite, hooks);
       return toolText(result.report);
     },
   };
@@ -436,7 +588,7 @@ export function apply(ctx) {
     description: '会话级文风延续开关：/voice on 开启，/voice off 关闭，/voice status 查看。默认关闭，仅当前会话生效。',
     input: { hint: 'on | off | status' },
     handler: async (invocation) => {
-      const action = String(invocation?.rawInput ?? '').trim().toLowerCase();
+      const action = parseVoiceAction(invocation);
       try {
         if (action === 'on') {
           setVoiceState(ctx, invocation, state, true);
@@ -470,3 +622,15 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register(checkTool), 'voice: register check tool');
   ctx.effect(() => ctx.commands.register(voiceCommand), 'voice: register command');
 }
+
+export const _internals = {
+  checkChapter,
+  createBackup,
+  createVoiceState,
+  parseVoiceAction,
+  prewriteBrief,
+  readBaselineFile,
+  readInsideWorkspace,
+  stateKeyFor,
+  validateBaselineSections,
+};

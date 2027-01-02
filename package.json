@@ -1,6 +1,6 @@
 {
   "name": "dsh-style-voice-continuity",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Minimal style-continuity Cordis plugin for DeepSeek Harness + ai-fiction-writer: turns confirmed local chapters into an editable style baseline and gives pre-write briefs and post-write sentence checks. Local-only, no network, no model training, no scoring.",
   "type": "module",
   "main": "index.js",
@@ -13,6 +13,7 @@
     "index.js",
     "lib/voice-core.js",
     "test/core.test.js",
+    "test/index.test.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
@@ -32,7 +33,7 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "node test/core.test.js"
+    "test": "node test/core.test.js && node test/index.test.js"
   },
   "dsh": {
     "bundle": {

@@ -2,7 +2,7 @@
 
 dsh-style-voice-continuity 是一个配合 ai-fiction-writer 使用的极简 DeepSeek Harness（DSH）Cordis 插件，把你在 chapters/ 里确认过的章节文风固化成根目录可手工编辑的「风格基线.md」，跨会话复用为写前约束和写后逐句检查。
 
-安装命令：`dsh plugin --profile desktop add github:NHHY7/dsh-style-voice-continuity#v0.1.2`（本地源码安装把 `github:NHHY7/dsh-style-voice-continuity#v0.1.2` 换成 `file:<插件绝对路径>`）。
+安装命令：`dsh plugin --profile desktop add github:NHHY7/dsh-style-voice-continuity#v0.1.3`（本地源码安装把 `github:NHHY7/dsh-style-voice-continuity#v0.1.3` 换成 `file:<插件绝对路径>`）。
 
 Compatible with: dsh 0.3.x / 0.4.x
 
@@ -12,20 +12,20 @@ Compatible with: dsh 0.3.x / 0.4.x
 
 ai-fiction-writer 的十个 Skill 已经负责大纲、设定、正文、逻辑、进度、去 AI 味、审稿和扫榜；本插件只补一层：**跨会话保留作者自己的文风基线**，并把这份基线用于写前和写后。它不写正文、不注册任何与 ai-fiction-writer 十个 Skill 同名的 Skill，只注册 3 个工具和 1 个斜杠命令：
 
-| 名称                                       | 类型   | 作用                                          | 写入范围                                                   |
-| ---------------------------------------- | ---- | ------------------------------------------- | ------------------------------------------------------ |
-| `/voice on` `/voice off` `/voice status` | 会话命令 | 开启、关闭、查看当前会话生效状态；默认关闭                       | 仅进程内当前会话状态                                             |
-| `voice_update_baseline`                  | 工具   | 从 chapters/ 提炼并重写根目录 `风格基线.md`（≤600 字）      | 只写根目录 `风格基线.md`                                        |
-| `voice_prewrite_brief`                   | 工具   | 在 `build_context.py` 生成上下文包之后，输出 ≤600 字写前简报 | 不写任何文件                                                 |
-| `voice_check_chapter`                    | 工具   | 写后逐句定位禁语、情绪直述、段末升华、否定-修正，给出句号与替换建议          | 默认只预览；仅 `write: true` 时写根目录 `.voice-backups/` 并写回被检查章节 |
+| 名称 | 类型 | 作用 | 写入范围 |
+| --- | --- | --- | --- |
+| `/voice on` `/voice off` `/voice status` | 会话命令 | 开启、关闭、查看当前会话生效状态；默认关闭 | 仅进程内当前会话状态 |
+| `voice_update_baseline` | 工具 | 从 chapters/ 提炼并重写根目录 `风格基线.md`（≤600 字） | 只写根目录 `风格基线.md` |
+| `voice_prewrite_brief` | 工具 | 在 `build_context.py` 生成上下文包之后，输出 ≤600 字写前简报 | 不写任何文件 |
+| `voice_check_chapter` | 工具 | 写后逐句定位禁语、情绪直述、段末升华、否定-修正，给出句号与替换建议 | 默认只预览；仅 `write: true` 时写根目录 `.voice-backups/` 并写回被检查章节 |
 
 ## 安装与卸载
 
 要求：DeepSeek Harness 0.3.x 或 0.4.x；Node.js >= 18；已安装 ai-fiction-writer；工作区里已有 `.novel/`（或先用 ai-fiction-writer 初始化）。
 
 ```powershell
-# 从 GitHub（已发布 v0.1.2）
-dsh plugin --profile desktop add github:NHHY7/dsh-style-voice-continuity#v0.1.2
+# 从 GitHub（已发布 v0.1.3）
+dsh plugin --profile desktop add github:NHHY7/dsh-style-voice-continuity#v0.1.3
 
 # 或从本地源码目录安装（无网络、无第三方依赖、无构建步骤）
 dsh plugin --profile desktop add file:<插件绝对路径> --offline
@@ -34,7 +34,7 @@ dsh plugin --profile desktop add file:<插件绝对路径> --offline
 dsh --profile desktop
 ```
 
-也可以在 DSH 会话里让 agent 调用 `plugin_manager` 的 `install_bundle`，目标填 `file:<插件绝对路径>` 或 `github:NHHY7/dsh-style-voice-continuity#v0.1.2`。当前 profile 的插件管理器会把包写入该 profile 的 `node_modules` 并在配置中挂载本包的 `cordis.patch.yml`。
+也可以在 DSH 会话里让 agent 调用 `plugin_manager` 的 `install_bundle`，目标填 `file:<插件绝对路径>` 或 `github:NHHY7/dsh-style-voice-continuity#v0.1.3`。当前 profile 的插件管理器会把包写入该 profile 的 `node_modules` 并在配置中挂载本包的 `cordis.patch.yml`。
 
 卸载（测试 profile 把 `desktop` 换成对应名字即可）：
 
@@ -143,13 +143,16 @@ dsh plugin --profile desktop remove dsh-style-voice-continuity
 - 禁语表来自内置常见套话候选在稿件中的实际出现，以及你手工添加的条目；未出现的套话不会凭空进表。
 - 自动替换只是写作辅助，可能改变原句细微语义；务必先读预览。对白内容永远不会被自动改写。
 - 会话开关是内存态，插件升级、重载、DSH 重启都会回到默认关闭。
+- 写后检查报告最多展示前 100 条命中；超限时注明总数与未展示数，显式 `write: true` 仍按全部命中句处理（并在报告中写明自动应用句数）。
 
 ## 开发与自测
 
 ```powershell
 cd dsh-style-voice-continuity
-node test/core.test.js       # Node 内置测试运行器，14 项核心测试
+npm test                    # 20 项核心测试 + 18 项插件集成测试
 npm pack --dry-run           # 查看实际打包清单（无网络）
 ```
 
 核心逻辑在 `lib/voice-core.js`（纯文本分析、无 I/O / 无网络），DSH 接入在 `index.js`（注册工具/命令、路径校验、备份写回）。项目用 MIT 许可证，见 [LICENSE](./LICENSE)。
+
+v0.1.3 变更：修复会话开关跨会话串话与内存增长、命令参数解析、工作区边界误判、人称锚点复合词误计、禁语统计把对白计入、空建议自动删句、手写基线缺小节静默退化、大纲匹配分级、段落编号口径、备份目录外指符号链接校验与并发写回竞态；新增 18 项插件集成测试。
